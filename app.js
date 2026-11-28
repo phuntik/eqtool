@@ -1,0 +1,368 @@
+'use strict';
+/* EQ Trainer — веб-апп. Транспорт (BLE / демо) → парсер пакетов → буфер → детектор попыток + график. */
+
+// ---------- протокол (см. PROTOCOL.md) ----------
+const UUID = n => `e9a1000${n}-5c3b-4c1e-9f2a-7d1b3a6c0e01`;
+const SVC = UUID(1), CH_DATA = UUID(2), CH_INFO = UUID(3), CH_CTRL = UUID(4), CH_PWR = UUID(5);
+
+function parsePacket(dv) {
+  if (dv.byteLength < 8 || dv.getUint8(0) !== 0x01) return null;
+  const n = dv.getUint8(1);
+  if (dv.byteLength < 8 + 2 * n) return null;
+  const samples = new Float32Array(n);
+  for (let i = 0; i < n; i++) samples[i] = dv.getInt16(8 + 2 * i, true);
+  return { seq: dv.getUint16(2, true), first: dv.getUint32(4, true), samples };
+}
+
+function buildPacket(seq, first, pa) {
+  const dv = new DataView(new ArrayBuffer(8 + 2 * pa.length));
+  dv.setUint8(0, 1); dv.setUint8(1, pa.length); dv.setUint16(2, seq & 0xffff, true); dv.setUint32(4, first, true);
+  pa.forEach((v, i) => dv.setInt16(8 + 2 * i, Math.max(-32767, Math.min(32767, Math.round(v))), true));
+  return dv;
+}
+
+// ---------- транспорт: BLE ----------
+class BleTransport {
+  constructor(h) { this.h = h; this.dev = null; }
+  static supported() { return !!(navigator.bluetooth && navigator.bluetooth.requestDevice); }
+  async start() {
+    this.dev = await navigator.bluetooth.requestDevice({ filters: [{ services: [SVC] }, { namePrefix: 'EQ-' }], optionalServices: [SVC] });
+    this.dev.addEventListener('gattserverdisconnected', () => this.h.onState('lost', this.dev.name));
+    this.h.onState('connecting', this.dev.name);
+    const srv = await this.dev.gatt.connect();
+    const s = await srv.getPrimaryService(SVC);
+    try {
+      const raw = await (await s.getCharacteristic(CH_INFO)).readValue();
+      this.h.onInfo(JSON.parse(new TextDecoder().decode(raw)));
+    } catch (e) { this.h.onInfo({}); }
+    this.ctrl = await s.getCharacteristic(CH_CTRL);
+    try { // аккумулятор — есть с прошивки 0.1.2
+      const pw = await s.getCharacteristic(CH_PWR);
+      const onPw = dv => dv.byteLength >= 4 && this.h.onPower({ pct: dv.getUint8(0), flags: dv.getUint8(1), mv: dv.getUint16(2, true) });
+      pw.addEventListener('characteristicvaluechanged', e => onPw(e.target.value));
+      onPw(await pw.readValue()); await pw.startNotifications();
+    } catch (e) { this.h.onPower(null); }
+    const d = await s.getCharacteristic(CH_DATA);
+    d.addEventListener('characteristicvaluechanged', e => { const p = parsePacket(e.target.value); if (p) this.h.onPacket(p); });
+    await d.startNotifications();
+    this.h.onState('live', this.dev.name);
+  }
+  async send(bytes) { try { await this.ctrl.writeValueWithoutResponse(new Uint8Array(bytes)); } catch (e) { /* не критично */ } }
+  stop() { try { this.dev && this.dev.gatt.connected && this.dev.gatt.disconnect(); } catch (e) {} }
+}
+
+// ---------- транспорт: демо (эмулятор датчика по тому же протоколу) ----------
+class DemoTransport {
+  constructor(h) { this.h = h; this.idx = 0; this.seq = 0; this.q = []; this.seg = null; this.t = 0; this.offset = 35; }
+  start() {
+    this.h.onInfo({ proto: 1, fw: 'демо', rate: 1000, range_pa: 20000, sensor: 'эмулятор' });
+    this.h.onState('demo', 'Демо');
+    this.h.onPower({ pct: 70, flags: 0, mv: 3900 });
+    this.t0 = performance.now(); this.sent = 0;
+    this.timer = setInterval(() => this.tick(), 20);
+  }
+  plan() { // серия импульсов Френзеля → пауза → удержание → пауза
+    const r = (a, b) => a + Math.random() * (b - a);
+    const q = [{ d: 1500, f: () => 0 }];
+    const n = 4 + (Math.random() * 3 | 0);
+    for (let i = 0; i < n; i++) {
+      const pk = r(2200, 4600), up = r(50, 90), dn = r(110, 180);
+      q.push({ d: up + dn, f: t => t < up ? pk * Math.sin(t / up * Math.PI / 2) : pk * Math.exp(-(t - up) / (dn / 3.2)) });
+      q.push({ d: r(380, 700), f: () => 0 });
+    }
+    q.push({ d: 2200, f: () => 0 });
+    const hp = r(3200, 5200), ru = r(350, 600), hd = r(1800, 3200), rd = r(250, 400);
+    q.push({ d: ru + hd + rd, f: t => t < ru ? hp * (1 - Math.cos(t / ru * Math.PI)) / 2
+      : t < ru + hd ? hp * (1 - 0.06 * (t - ru) / hd) + 120 * Math.sin((t - ru) / 140)
+      : hp * 0.94 * (1 - (t - ru - hd) / rd) });
+    q.push({ d: 2000, f: () => 0 });
+    const tv = r(-2600, -1500); // Тойнби: глоток с зажатым носом — сначала разрежение
+    q.push({ d: 520, f: t => t < 320 ? tv * Math.sin(t / 320 * Math.PI) : 500 * Math.sin((t - 320) / 200 * Math.PI) });
+    q.push({ d: 2400, f: () => 0 });
+    this.q = q;
+  }
+  sample() {
+    if (!this.seg || this.t >= this.seg.d) {
+      if (this.seg) this.t -= this.seg.d;
+      if (!this.q.length) this.plan();
+      this.seg = this.q.shift();
+    }
+    const v = this.seg.f(this.t) + this.offset + (Math.random() - 0.5) * 16;
+    this.t += 1;
+    return v;
+  }
+  tick() {
+    const due = Math.floor((performance.now() - this.t0)); // мс = сэмплы при 1 кГц
+    while (this.sent + 20 <= due) {
+      const pa = []; for (let i = 0; i < 20; i++) pa.push(this.sample());
+      const p = parsePacket(buildPacket(this.seq++, this.idx, pa));
+      this.idx += 20; this.sent += 20;
+      this.h.onPacket(p);
+    }
+  }
+  send(bytes) { if (bytes[0] === 0x01) this.offset = 0; }
+  stop() { clearInterval(this.timer); }
+}
+
+// ---------- состояние ----------
+const RATE_DEF = 1000, BUF_SEC = 60;
+const S = {
+  rate: RATE_DEF, buf: new Float32Array(RATE_DEF * BUF_SEC), valid: new Uint8Array(RATE_DEF * BUF_SEC),
+  lastIdx: -1, lastArrival: 0, head: -1, zero: 0,
+  unit: 'hpa', win: 10, target: 0, transport: null, mode: 'off', info: {},
+  attempts: [], cur: null, below: 0,
+};
+const PREF_KEY = 'eq-prefs-v1';
+try { Object.assign(S, JSON.parse(localStorage.getItem(PREF_KEY) || '{}')); } catch (e) {}
+function savePrefs() { try { localStorage.setItem(PREF_KEY, JSON.stringify({ unit: S.unit, win: S.win, target: S.target })); } catch (e) {} }
+
+const UNITS = { hpa: { k: 1, name: 'гПа', dec: 1 }, cmh2o: { k: 1.01972, name: 'смH₂O', dec: 1 } };
+const fmt = (hpa, dec) => (hpa * UNITS[S.unit].k).toFixed(dec ?? UNITS[S.unit].dec);
+
+const N = () => S.buf.length;
+function resetBuffer() { S.valid.fill(0); S.lastIdx = -1; S.head = -1; S.cur = null; S.below = 0; }
+
+// ---------- детектор попыток ----------
+const TH_START = 5, TH_END = 2, END_HOLD_MS = 150, MIN_MS = 40;
+function detect(idx, v) {
+  if (!S.cur) {
+    if (v >= TH_START) { S.cur = { start: idx, peak: v, peakIdx: idx }; S.below = 0; }
+    return;
+  }
+  const c = S.cur;
+  if (v > c.peak) { c.peak = v; c.peakIdx = idx; }
+  if (v < TH_END) { if (++S.below >= END_HOLD_MS * S.rate / 1000) finishAttempt(idx - S.below); }
+  else S.below = 0;
+}
+function finishAttempt(end) {
+  const c = S.cur; S.cur = null; S.below = 0;
+  const dur = (end - c.start) / S.rate * 1000;
+  if (dur < MIN_MS) return;
+  let hold = 0, rise = null;
+  for (let i = c.start; i <= end; i++) {
+    const v = S.buf[i % N()] - S.zero;
+    if (v >= 0.8 * c.peak) hold++;
+    if (rise === null && v >= 0.9 * c.peak) rise = (i - c.start) / S.rate * 1000;
+  }
+  S.attempts.unshift({ at: Date.now(), peak: c.peak, dur, hold: hold / S.rate * 1000, rise: rise || 0, kind: dur < 600 ? 'pulse' : 'hold' });
+  if (S.attempts.length > 200) S.attempts.length = 200;
+  renderAttempts();
+}
+
+// ---------- приём пакетов ----------
+const handlers = {
+  onInfo(info) { S.info = info || {}; if (info && info.rate && info.rate !== S.rate) { S.rate = info.rate; S.buf = new Float32Array(S.rate * BUF_SEC); S.valid = new Uint8Array(S.rate * BUF_SEC); } resetBuffer(); renderInfo(); },
+  onPacket(p) {
+    if (S.lastIdx >= 0 && p.first + p.samples.length - 1 < S.lastIdx - S.rate) resetBuffer(); // перезапуск устройства
+    for (let i = 0; i < p.samples.length; i++) {
+      const idx = p.first + i, hpa = p.samples[i] / 100;
+      S.buf[idx % N()] = hpa; S.valid[idx % N()] = 1;
+      detect(idx, hpa - S.zero);
+    }
+    // дыра в номерах — помечаем пропуск, чтобы линия рвалась
+    if (S.lastIdx >= 0) for (let j = S.lastIdx + 1; j < p.first && j > p.first - N(); j++) S.valid[j % N()] = 0;
+    S.lastIdx = Math.max(S.lastIdx, p.first + p.samples.length - 1);
+    S.lastArrival = performance.now();
+  },
+  onPower(p) { S.bat = p; renderBattery(); },
+  onState(state, name) { S.mode = state; renderStatus(name); if (state === 'live' || state === 'demo') keepAwake(); },
+};
+
+async function connectBle() {
+  if (!BleTransport.supported()) { toast('Bluetooth в этом браузере недоступен. Открой апп в Chrome на Android.'); return; }
+  const prev = S.transport;
+  const t = new BleTransport(handlers);
+  try {
+    await t.start();
+    if (prev) prev.stop();
+    S.transport = t; S.zero = 0; S.attempts = []; renderAttempts();
+  } catch (e) {
+    if (e && e.name === 'NotFoundError') return; // пользователь закрыл выбор
+    toast('Не удалось подключиться: ' + (e && e.message || e) + '. Проверь, что плата включена и рядом.');
+    if (prev) handlers.onState(prev instanceof DemoTransport ? 'demo' : 'off', 'Демо');
+  }
+}
+function startDemo() {
+  if (S.transport) S.transport.stop();
+  S.transport = new DemoTransport(handlers); S.zero = 0; S.attempts = []; renderAttempts();
+  S.transport.start();
+}
+function doZero() {
+  // ноль = среднее за последние 300 мс
+  if (S.lastIdx < 0) return;
+  let s = 0, n = 0; const k = Math.min(300, S.lastIdx + 1);
+  for (let i = S.lastIdx - k + 1; i <= S.lastIdx; i++) if (S.valid[i % N()]) { s += S.buf[i % N()]; n++; }
+  if (n) S.zero = s / n;
+  toast('Ноль выставлен');
+}
+
+// ---------- экран не гаснет во время сессии ----------
+let wake = null;
+async function keepAwake() { try { if (!wake && navigator.wakeLock) { wake = await navigator.wakeLock.request('screen'); wake.addEventListener('release', () => wake = null); } } catch (e) {} }
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && (S.mode === 'live' || S.mode === 'demo')) keepAwake(); });
+
+// ---------- UI ----------
+const $ = id => document.getElementById(id);
+let toastT;
+function toast(msg) { const el = $('toast'); el.textContent = msg; el.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => el.hidden = true, 3800); }
+
+function renderStatus(name) {
+  const st = $('status'), map = { off: ['Не подключено', 'off'], connecting: ['Подключение…', 'wait'], live: [name || 'Датчик', 'live'], demo: ['Демо-режим', 'demo'], lost: ['Связь потеряна', 'err'] };
+  const [txt, cls] = map[S.mode] || map.off;
+  st.textContent = txt; st.dataset.state = cls;
+  $('btn-connect').textContent = S.mode === 'live' ? 'Переподключить' : 'Подключить датчик';
+}
+function renderBattery() {
+  const el = $('bat'), b = S.bat;
+  if (!b || b.pct === 255) { el.hidden = true; return; }
+  el.hidden = false;
+  el.style.setProperty('--lvl', b.pct);
+  el.dataset.low = b.pct <= 20 ? '1' : '';
+  el.querySelector('span').textContent = (b.flags & 2) ? 'заряжен' : (b.flags & 1) ? b.pct + '% ⚡' : b.pct + '%';
+  el.title = `аккумулятор ${b.mv} мВ`;
+}
+function renderInfo() { const i = S.info; $('info').textContent = `протокол v${i.proto ?? '?'} · прошивка ${i.fw ?? '?'} · ${S.rate} Гц · ${i.sensor ?? ''}`; }
+function renderUnits() {
+  document.querySelectorAll('[data-unit-label]').forEach(e => e.textContent = UNITS[S.unit].name);
+  document.querySelectorAll('#seg-unit button').forEach(b => b.setAttribute('aria-pressed', b.dataset.v === S.unit));
+  document.querySelectorAll('#seg-win button').forEach(b => b.setAttribute('aria-pressed', +b.dataset.v === S.win));
+  $('target-val').textContent = S.target ? fmt(S.target, 0) : 'выкл';
+  renderAttempts();
+}
+function renderAttempts() {
+  const list = $('attempts'), a = S.attempts;
+  $('sum-count').textContent = a.length;
+  $('sum-best').textContent = a.length ? fmt(Math.max(...a.map(x => x.peak))) : '—';
+  const holds = a.filter(x => x.kind === 'hold');
+  $('sum-hold').textContent = holds.length ? (Math.max(...holds.map(x => x.hold)) / 1000).toFixed(1) : '—';
+  if (!a.length) { list.innerHTML = '<li class="empty">Попытки появятся здесь: дуй в трубку — каждая продувка выше 5 гПа записывается автоматически.</li>'; return; }
+  list.innerHTML = a.slice(0, 30).map((x, i) => {
+    const t = new Date(x.at).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    const hit = S.target && x.peak >= S.target ? ' hit' : '';
+    return `<li class="att${hit}"><span class="kind ${x.kind}">${x.kind === 'pulse' ? 'импульс' : 'удержание'}</span>
+      <span class="num"><b>${fmt(x.peak)}</b> <small>${UNITS[S.unit].name}</small></span>
+      <span class="num">${(x.dur / 1000).toFixed(2)} <small>с</small></span>
+      <span class="num">${(x.hold / 1000).toFixed(2)} <small>с</small></span>
+      <span class="num mut">${(x.rise | 0)} <small>мс</small></span>
+      <span class="mut tm">${t}</span></li>`;
+  }).join('');
+}
+
+// ---------- график ----------
+const cv = $('chart'), ctx = cv.getContext('2d');
+let colors = {}, colorsAt = 0, yMax = 60, yMin = 0;
+function readColors() { const cs = getComputedStyle(document.documentElement); ['--signal', '--signal-fill', '--grid', '--muted', '--target', '--fg'].forEach(k => colors[k] = cs.getPropertyValue(k).trim()); colorsAt = performance.now(); }
+function niceMax(v) { const steps = [20, 30, 40, 60, 80, 100, 150, 200]; return steps.find(s => s >= v) || 200; }
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - colorsAt > 1000) readColors();
+  const dpr = window.devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H);
+
+  // плавная «голова»: опережаем последний пакет по часам, но с задержкой 40 мс
+  const DELAY = 0.04 * S.rate;
+  if (S.lastIdx >= 0) {
+    const est = S.lastIdx + (now - S.lastArrival) * S.rate / 1000 - DELAY;
+    S.head = Math.max(S.head, Math.min(est, S.lastIdx));
+  }
+  const head = Math.floor(S.head), span = S.win * S.rate;
+  const padL = 34, padR = 8, padT = 10, padB = 20, cw = W - padL - padR, ch = H - padT - padB;
+
+  // min/max по колонкам пикселей
+  const cols = Math.max(1, Math.floor(cw)), per = span / cols;
+  // буферы колонок переиспользуются между кадрами (растут только при расширении canvas)
+  if (!frame.mins || frame.mins.length < cols) { frame.mins = new Float32Array(cols); frame.maxs = new Float32Array(cols); frame.ok = new Uint8Array(cols); }
+  const mins = frame.mins, maxs = frame.maxs, ok = frame.ok; ok.fill(0, 0, cols);
+  let vmax = 0, vmin = 0;
+  if (head >= 0) for (let c = 0; c < cols; c++) {
+    const a = Math.floor(head - span + c * per), b = Math.floor(head - span + (c + 1) * per);
+    let mn = Infinity, mx = -Infinity;
+    for (let i = Math.max(a, head - N() + 1, 0); i < b && i <= head; i++) {
+      const k = i % N(); if (!S.valid[k]) continue;
+      const v = (S.buf[k] - S.zero) * UNITS[S.unit].k; if (v < mn) mn = v; if (v > mx) mx = v;
+    }
+    if (mx > -Infinity) { mins[c] = mn; maxs[c] = mx; ok[c] = 1; if (mx > vmax) vmax = mx; if (mn < vmin) vmin = mn; }
+  }
+  const tgt = S.target * UNITS[S.unit].k;
+  const want = niceMax(Math.max(40, vmax * 1.1, tgt * 1.15));
+  yMax += (want - yMax) * 0.12;
+  const wantMin = vmin < -3 ? -niceMax(Math.max(20, -vmin * 1.1)) : 0; // вакуум: ось уходит ниже нуля только когда он есть
+  yMin += (wantMin - yMin) * 0.12;
+  const y = v => padT + ch - Math.max(-0.02, Math.min(1.02, (v - yMin) / (yMax - yMin))) * ch;
+
+  // сетка и подписи
+  const rng = yMax - yMin, step = rng > 120 ? 50 : rng > 60 ? 20 : 10;
+  ctx.font = '11px "JetBrains Mono", ui-monospace, monospace'; ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+  for (let v = Math.ceil(yMin / step) * step; v <= yMax + 0.01; v += step) {
+    ctx.strokeStyle = colors['--grid']; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(padL, Math.round(y(v)) + 0.5); ctx.lineTo(W - padR, Math.round(y(v)) + 0.5); ctx.stroke();
+    ctx.fillStyle = colors['--muted']; ctx.fillText(v, padL - 6, y(v));
+  }
+  ctx.textAlign = 'center'; ctx.textBaseline = 'alphabetic';
+  const tstep = S.win > 10 ? 5 : S.win > 5 ? 2 : 1;
+  ctx.fillStyle = colors['--muted'];
+  for (let s = 0; s <= S.win; s += tstep) {
+    const x = padL + cw - s / S.win * cw;
+    ctx.textAlign = s === 0 ? 'right' : s === S.win ? 'left' : 'center';
+    ctx.fillText(s ? `−${s}с` : 'сейчас', x, H - 5);
+  }
+
+  // цель
+  if (tgt > 0) {
+    ctx.save(); ctx.setLineDash([6, 5]); ctx.strokeStyle = colors['--target']; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(padL, y(tgt)); ctx.lineTo(W - padR, y(tgt)); ctx.stroke(); ctx.restore();
+  }
+
+  // заливка + линия (по максимумам, с вертикальными штрихами min-max)
+  ctx.lineJoin = 'round';
+  let started = false; ctx.beginPath();
+  for (let c = 0; c < cols; c++) { if (!ok[c]) { started = false; continue; } const x = padL + c; if (!started) { ctx.moveTo(x, y(maxs[c])); started = true; } else ctx.lineTo(x, y(maxs[c])); }
+  ctx.strokeStyle = colors['--signal']; ctx.lineWidth = 2; ctx.stroke();
+  ctx.beginPath();
+  for (let c = 0; c < cols; c++) if (ok[c] && maxs[c] - mins[c] > 0.3) { ctx.moveTo(padL + c + 0.5, y(mins[c])); ctx.lineTo(padL + c + 0.5, y(maxs[c])); }
+  ctx.lineWidth = 1; ctx.stroke();
+  // area
+  ctx.beginPath(); started = false; let lastX = padL;
+  for (let c = 0; c < cols; c++) { if (!ok[c]) continue; const x = padL + c; if (!started) { ctx.moveTo(x, y(0)); started = true; } ctx.lineTo(x, y(maxs[c])); lastX = x; }
+  if (started) { ctx.lineTo(lastX, y(0)); ctx.closePath(); ctx.fillStyle = colors['--signal-fill']; ctx.fill(); }
+
+  // текущее значение (сглаживание 30 мс) — обновляем цифры 12 раз/с
+  if (head >= 0 && now - (frame.numAt || 0) > 80) {
+    frame.numAt = now;
+    let s = 0, n = 0; for (let i = head - 0.03 * S.rate; i <= head; i++) { const k = ((Math.floor(i) % N()) + N()) % N(); if (S.valid[k]) { s += S.buf[k]; n++; } }
+    const v = n ? s / n - S.zero : 0;
+    $('now').textContent = fmt(v);
+    $('now-peak').textContent = S.cur ? fmt(S.cur.peak) : (S.attempts[0] ? fmt(S.attempts[0].peak) : '—');
+    $('now-peak-lbl').textContent = S.cur ? 'пик сейчас' : 'пик прошлой';
+    $('readout').dataset.hit = S.target && v >= S.target ? '1' : '';
+  }
+}
+
+// ---------- обновления (service worker, только на хостинге) ----------
+function initSW() {
+  if (!('serviceWorker' in navigator) || location.protocol !== 'https:' && location.hostname !== 'localhost') return;
+  let reloading = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (!reloading) { reloading = true; location.reload(); } });
+  navigator.serviceWorker.register('./sw.js').then(reg => {
+    const show = () => { const b = $('update'); b.hidden = false; $('btn-update').onclick = () => reg.waiting && reg.waiting.postMessage('skip'); };
+    if (reg.waiting && navigator.serviceWorker.controller) show();
+    reg.addEventListener('updatefound', () => { const w = reg.installing; w && w.addEventListener('statechange', () => { if (w.state === 'installed' && navigator.serviceWorker.controller) show(); }); });
+    setInterval(() => reg.update().catch(() => {}), 30 * 60 * 1000);
+  }).catch(() => {});
+}
+
+// ---------- старт ----------
+$('btn-connect').onclick = connectBle;
+$('btn-demo').onclick = startDemo;
+$('btn-zero').onclick = () => { doZero(); S.transport && S.transport.send([0x01]); };
+$('btn-clear').onclick = () => { S.attempts = []; renderAttempts(); };
+document.querySelectorAll('#seg-unit button').forEach(b => b.onclick = () => { S.unit = b.dataset.v; savePrefs(); renderUnits(); });
+document.querySelectorAll('#seg-win button').forEach(b => b.onclick = () => { S.win = +b.dataset.v; savePrefs(); renderUnits(); });
+$('target-minus').onclick = () => { S.target = Math.max(0, S.target - 5); savePrefs(); renderUnits(); };
+$('target-plus').onclick = () => { S.target = Math.min(150, S.target + 5); savePrefs(); renderUnits(); };
+if (!BleTransport.supported()) $('ble-note').hidden = false;
+renderUnits(); renderStatus(); readColors();
+startDemo(); // открываемся в рабочем состоянии; подключение датчика заменит демо
+requestAnimationFrame(frame);
+initSW();

@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#061720">
+<link rel="icon" href="icon-192.png">
+<title>EQ Тренажёр</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Manrope:wght@500;700;800&family=JetBrains+Mono:wght@500;700&display=swap">
+<style>
+/* Layout: одна колонка «прибор» — статус, крупное показание, график, управление, журнал попыток. Цвета — толща воды + оранжевый буй цели. */
+:root {
+  --bg: #eef4f6; --surface: #ffffff; --line: #d3e1e6; --fg: #0b2733; --muted: #587380;
+  --signal: #0a8597; --signal-fill: rgba(10,133,151,.14); --grid: #dde8ec; --target: #d0670a; --live: #1a9b5c; --err: #c23a2b;
+  --f-ui: "Manrope", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --f-num: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #061720; --surface: #0b2330; --line: #17394a; --fg: #e3f0f4; --muted: #86a6b3;
+  --signal: #49c6d6; --signal-fill: rgba(73,198,214,.16); --grid: #123040; --target: #ff9d4a; --live: #3fcf8a; --err: #ff6b5b; color-scheme: dark } }
+:root[data-theme="dark"] {
+  --bg: #061720; --surface: #0b2330; --line: #17394a; --fg: #e3f0f4; --muted: #86a6b3;
+  --signal: #49c6d6; --signal-fill: rgba(73,198,214,.16); --grid: #123040; --target: #ff9d4a; --live: #3fcf8a; --err: #ff6b5b; color-scheme: dark }
+[hidden] { display: none !important; }
+html, body { height: 100%; }
+body { margin: 0; -webkit-text-size-adjust: 100%; }
+body { background: var(--bg); color: var(--fg); font: 500 15px/1.45 var(--f-ui); }
+.wrap { max-width: 760px; margin: 0 auto; padding-block: 12px 40px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
+  display: flex; flex-direction: column; gap: 14px; }
+header { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+h1 { font: 800 1.15rem/1.1 var(--f-ui); letter-spacing: -.01em; margin: 0; }
+h1 small { font-weight: 500; color: var(--muted); font-size: .8rem; margin-left: 6px; }
+#status { font: 700 .78rem var(--f-ui); letter-spacing: .04em; text-transform: uppercase; padding: 5px 10px 5px 22px; border-radius: 99px;
+  border: 1px solid var(--line); background: var(--surface); position: relative; color: var(--muted); }
+#status::before { content: ""; position: absolute; left: 9px; top: 50%; width: 7px; height: 7px; margin-top: -3.5px; border-radius: 50%; background: var(--muted); }
+#status[data-state="live"] { color: var(--live); } #status[data-state="live"]::before { background: var(--live); box-shadow: 0 0 0 3px color-mix(in srgb, var(--live) 25%, transparent); }
+#status[data-state="demo"] { color: var(--target); } #status[data-state="demo"]::before { background: var(--target); }
+#status[data-state="err"] { color: var(--err); } #status[data-state="err"]::before { background: var(--err); }
+
+.hdr-r { display: flex; align-items: center; gap: 8px; }
+#bat { display: inline-flex; align-items: center; gap: 6px; font: 700 .78rem var(--f-num); color: var(--muted); }
+#bat i { width: 22px; height: 11px; border: 1.5px solid currentColor; border-radius: 3px; position: relative; display: inline-block; }
+#bat i::before { content: ""; position: absolute; left: 1.5px; top: 1.5px; bottom: 1.5px; width: calc((100% - 3px) * var(--lvl, 0) / 100); background: var(--live); border-radius: 1px; }
+#bat i::after { content: ""; position: absolute; right: -4px; top: 3px; width: 2px; height: 4px; background: currentColor; border-radius: 0 1px 1px 0; }
+#bat[data-low="1"] { color: var(--err); } #bat[data-low="1"] i::before { background: var(--err); }
+.panel { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; }
+#readout { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; padding: 14px 16px 6px; }
+.big { font: 700 clamp(3rem, 15vw, 4.6rem)/0.95 var(--f-num); font-variant-numeric: tabular-nums; letter-spacing: -.03em; transition: color .15s; }
+#readout[data-hit="1"] .big { color: var(--target); }
+.big-unit { font: 700 .9rem var(--f-ui); color: var(--muted); margin-left: 6px; }
+.side { text-align: right; display: flex; flex-direction: column; gap: 2px; padding-bottom: 6px; }
+.lbl { font: 700 .68rem var(--f-ui); letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+.side .v { font: 700 1.35rem var(--f-num); font-variant-numeric: tabular-nums; }
+.chart-box { padding: 0 6px 6px; }
+#chart { display: block; width: 100%; height: clamp(210px, 38vh, 360px); }
+
+.controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+button { font: 700 .9rem var(--f-ui); color: var(--fg); background: var(--surface); border: 1px solid var(--line); border-radius: 10px;
+  padding: 10px 14px; cursor: pointer; min-height: 44px; }
+button:hover { border-color: var(--signal); }
+button:focus-visible { outline: 2px solid var(--signal); outline-offset: 2px; }
+button.primary { background: var(--signal); border-color: var(--signal); color: var(--bg); }
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+.seg button { border: 0; border-radius: 0; padding: 10px 12px; font-family: var(--f-num); font-size: .82rem; }
+.seg button + button { border-left: 1px solid var(--line); }
+.seg button[aria-pressed="true"] { background: var(--fg); color: var(--bg); }
+.target { display: inline-flex; align-items: center; gap: 6px; border: 1px dashed var(--target); border-radius: 10px; padding: 0 4px 0 10px; }
+.target .lbl { color: var(--target); }
+.target button { border: 0; min-width: 40px; padding: 8px; font-size: 1.1rem; background: transparent; }
+#target-val { font: 700 .9rem var(--f-num); min-width: 3.2em; text-align: center; }
+.grow { flex: 1; }
+
+.summary { display: grid; grid-template-columns: repeat(3, 1fr); }
+.summary div { padding: 12px 14px; display: flex; flex-direction: column; gap: 2px; }
+.summary div + div { border-left: 1px solid var(--line); }
+.summary .v { font: 700 1.4rem var(--f-num); font-variant-numeric: tabular-nums; }
+.summary small { color: var(--muted); font-weight: 500; font-size: .75rem; }
+
+.log-head { display: flex; justify-content: space-between; align-items: center; padding: 12px 14px 4px; }
+.log-head button { min-height: 34px; padding: 6px 10px; font-size: .78rem; }
+#attempts { list-style: none; margin: 0; padding: 0 0 6px; }
+.att { display: grid; grid-template-columns: 6.6em 1fr 1fr 1.25fr .9fr auto; gap: 8px; align-items: baseline; padding: 9px 14px; border-top: 1px solid var(--line); }
+.att.hit { box-shadow: inset 3px 0 0 var(--target); }
+.num { font-family: var(--f-num); font-variant-numeric: tabular-nums; font-size: .9rem; white-space: nowrap; }
+.num small, .att small { color: var(--muted); font-family: var(--f-ui); font-size: .7rem; }
+.mut { color: var(--muted); } .tm { font: 500 .75rem var(--f-num); }
+.kind { font: 700 .66rem var(--f-ui); letter-spacing: .06em; text-transform: uppercase; padding: 3px 7px; border-radius: 6px; justify-self: start; }
+.kind.pulse { background: var(--signal-fill); color: var(--signal); }
+.kind.hold { background: color-mix(in srgb, var(--target) 16%, transparent); color: var(--target); }
+.empty { padding: 14px; color: var(--muted); border-top: 1px solid var(--line); }
+@media (max-width: 560px) {
+  .att { grid-template-columns: 6.2em 1fr 1fr 1fr; gap: 6px; padding: 9px 12px; }
+  .num { font-size: .84rem; }
+  .att .tm, .att .num.mut { display: none; }
+}
+.note { color: var(--muted); font-size: .85rem; margin: 0; }
+#info { font: 500 .72rem var(--f-num); color: var(--muted); }
+#toast, #update { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+  background: var(--fg); color: var(--bg); padding: 10px 14px; border-radius: 12px; font-weight: 700; font-size: .88rem; max-width: calc(100% - 32px); z-index: 20; }
+#update { display: flex; gap: 12px; align-items: center; }
+#update button { min-height: 34px; padding: 6px 12px; background: var(--signal); border-color: var(--signal); color: var(--bg); }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>EQ Тренажёр <small>продувка ушей</small></h1>
+    <span class="hdr-r"><span id="bat" hidden><i></i><span></span></span><span id="status" data-state="off">Не подключено</span></span>
+  </header>
+
+  <section class="panel">
+    <div id="readout">
+      <div><div class="lbl">давление</div><span class="big" id="now">0.0</span><span class="big-unit" data-unit-label>гПа</span></div>
+      <div class="side"><span class="lbl" id="now-peak-lbl">пик прошлой</span><span class="v" id="now-peak">—</span></div>
+    </div>
+    <div class="chart-box"><canvas id="chart" aria-label="График давления в реальном времени"></canvas></div>
+  </section>
+
+  <div class="controls">
+    <button class="primary" id="btn-connect">Подключить датчик</button>
+    <button id="btn-demo">Демо</button>
+    <button id="btn-zero" title="Принять текущее давление за ноль">Ноль</button>
+    <span class="grow"></span>
+    <div class="seg" id="seg-unit" role="group" aria-label="Единицы"><button data-v="hpa">гПа</button><button data-v="cmh2o">смH₂O</button></div>
+    <div class="seg" id="seg-win" role="group" aria-label="Окно графика"><button data-v="5">5с</button><button data-v="10">10с</button><button data-v="30">30с</button></div>
+    <div class="target"><span class="lbl">цель</span><button id="target-minus" aria-label="Цель меньше">−</button><span id="target-val">выкл</span><button id="target-plus" aria-label="Цель больше">+</button></div>
+  </div>
+  <p class="note" id="ble-note" hidden>Bluetooth в этом браузере недоступен — сейчас работает эмулятор датчика. Для настоящего устройства открой апп в Chrome на Android.</p>
+
+  <section class="panel">
+    <div class="summary">
+      <div><span class="lbl">попыток</span><span class="v" id="sum-count">0</span></div>
+      <div><span class="lbl">лучший пик</span><span class="v"><span id="sum-best">—</span> <small data-unit-label>гПа</small></span></div>
+      <div><span class="lbl">макс. удержание</span><span class="v"><span id="sum-hold">—</span> <small>с</small></span></div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="log-head"><span class="lbl">журнал попыток · пик · длительность · удержание ≥80% пика · набор до 90%</span><button id="btn-clear">Очистить</button></div>
+    <ul id="attempts"></ul>
+  </section>
+
+  <div id="info"></div>
+</div>
+<div id="toast" role="status" hidden></div>
+<div id="update" hidden><span>Доступна новая версия</span><button id="btn-update">Обновить</button></div>
+
+<script src="app.js"></script>
+</body>
+</html>
