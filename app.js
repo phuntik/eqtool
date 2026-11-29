@@ -357,6 +357,16 @@ $('btn-connect').onclick = connectBle;
 $('btn-demo').onclick = startDemo;
 $('btn-zero').onclick = () => { doZero(); S.transport && S.transport.send([0x01]); };
 $('btn-clear').onclick = () => { S.attempts = []; renderAttempts(); };
+// фуллскрин графика: настоящий Fullscreen API (Android Chrome), иначе — панель поверх страницы
+const fsPanel = $('chart-panel');
+const FS_ICON = ['<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4"/></svg>', '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M6 2v4H2M14 6h-4V2M10 14v-4h4M2 10h4v4"/></svg>'];
+function setFs(on) { fsPanel.classList.toggle('fs', on); $('btn-fs').innerHTML = FS_ICON[on ? 1 : 0]; $('btn-fs').title = on ? 'Свернуть' : 'График на весь экран'; }
+$('btn-fs').onclick = () => {
+  const on = !fsPanel.classList.contains('fs');
+  if (on) { setFs(true); fsPanel.requestFullscreen && fsPanel.requestFullscreen({ navigationUI: 'hide' }).catch(() => {}); }
+  else { setFs(false); document.fullscreenElement && document.exitFullscreen().catch(() => {}); }
+};
+document.addEventListener('fullscreenchange', () => { if (!document.fullscreenElement) setFs(false); });
 document.querySelectorAll('#seg-unit button').forEach(b => b.onclick = () => { S.unit = b.dataset.v; savePrefs(); renderUnits(); });
 document.querySelectorAll('#seg-win button').forEach(b => b.onclick = () => { S.win = +b.dataset.v; savePrefs(); renderUnits(); });
 $('target-minus').onclick = () => { S.target = Math.max(0, S.target - 5); savePrefs(); renderUnits(); };

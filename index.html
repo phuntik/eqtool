@@ -55,7 +55,17 @@ h1 small { font-weight: 500; color: var(--muted); font-size: .8rem; margin-left:
 .side { text-align: right; display: flex; flex-direction: column; gap: 2px; padding-bottom: 6px; }
 .lbl { font: 700 .68rem var(--f-ui); letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
 .side .v { font: 700 1.35rem var(--f-num); font-variant-numeric: tabular-nums; }
-.chart-box { padding: 0 6px 6px; }
+.chart-box { padding: 0 6px 6px; position: relative; }
+#btn-fs { position: absolute; top: 4px; right: 10px; min-height: 32px; padding: 7px 8px; line-height: 0; opacity: .8; color: var(--muted); }
+/* фуллскрин графика: панель на весь экран (Fullscreen API, а где его нет — просто fixed поверх) */
+#chart-panel.fs { position: fixed; inset: 0; z-index: 30; border-radius: 0; border: 0; display: flex; flex-direction: column;
+  padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px); }
+#chart-panel.fs .chart-box { flex: 1; min-height: 0; display: flex; }
+#chart-panel.fs #chart { height: auto; flex: 1; min-height: 0; }
+#chart-panel.fs #readout { padding: 8px 14px 2px; }
+#chart-panel.fs .big { font-size: clamp(2rem, 9vmin, 3.4rem); }
+.mode { font: 700 .78rem var(--f-ui); color: var(--muted); text-decoration: none; border: 1px solid var(--line); border-radius: 99px; padding: 5px 10px; }
+.mode:hover { color: var(--fg); border-color: var(--signal); }
 #chart { display: block; width: 100%; height: clamp(210px, 38vh, 360px); }
 
 .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
@@ -111,15 +121,15 @@ button.primary { background: var(--signal); border-color: var(--signal); color: 
 <div class="wrap">
   <header>
     <h1>EQ Тренажёр <small>продувка ушей</small></h1>
-    <span class="hdr-r"><span id="bat" hidden><i></i><span></span></span><span id="status" data-state="off">Не подключено</span></span>
+    <span class="hdr-r"><a class="mode" href="./simple/" title="Упрощённая версия: только график">simple</a><span id="bat" hidden><i></i><span></span></span><span id="status" data-state="off">Не подключено</span></span>
   </header>
 
-  <section class="panel">
+  <section class="panel" id="chart-panel">
     <div id="readout">
       <div><div class="lbl">давление</div><span class="big" id="now">0.0</span><span class="big-unit" data-unit-label>гПа</span></div>
       <div class="side"><span class="lbl" id="now-peak-lbl">пик прошлой</span><span class="v" id="now-peak">—</span></div>
     </div>
-    <div class="chart-box"><canvas id="chart" aria-label="График давления в реальном времени"></canvas></div>
+    <div class="chart-box"><canvas id="chart" aria-label="График давления в реальном времени"></canvas><button id="btn-fs" title="График на весь экран" aria-label="График на весь экран"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4"/></svg></button></div>
   </section>
 
   <div class="controls">

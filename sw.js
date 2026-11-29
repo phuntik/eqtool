@@ -1,5 +1,5 @@
 // EQ Тренажёр — офлайн-кеш. Меняй VERSION при каждом деплое → у пользователей появится «Доступна новая версия».
-const VERSION = 'eq-v0.1.4';
+const VERSION = 'eq-v0.1.5';
 const SHELL = ['./', './index.html', './app.js', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
 self.addEventListener('install', e => e.waitUntil(caches.open(VERSION).then(c => c.addAll(SHELL.map(u => new Request(u, { cache: 'reload' }))))));
 self.addEventListener('activate', e => e.waitUntil(
