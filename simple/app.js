@@ -1,5 +1,5 @@
 'use strict';
-const APPV = 'eqs-v0.1.3';  // подставляет build.py из sw.js
+const APPV = 'eqs-v0.1.4';  // подставляет build.py из sw.js
 /* EQ Trainer — веб-апп. Транспорт (BLE / демо) → парсер пакетов → буфер → детектор попыток + график. */
 
 // ---------- протокол (см. PROTOCOL.md) ----------
@@ -24,11 +24,12 @@ function buildPacket(seq, first, pa) {
 
 // ---------- транспорт: BLE ----------
 class BleTransport {
-  constructor(h) { this.h = h; this.dev = null; }
+  constructor(h, dev) { this.h = h; this.dev = dev || null; }
   static supported() { return !!(navigator.bluetooth && navigator.bluetooth.requestDevice); }
   async start() {
-    this.dev = await navigator.bluetooth.requestDevice({ filters: [{ services: [SVC] }, { namePrefix: 'EQ-' }], optionalServices: [SVC] });
-    this.dev.addEventListener('gattserverdisconnected', () => this.h.onState('lost', this.dev.name));
+    if (!this.dev) this.dev = await navigator.bluetooth.requestDevice({ filters: [{ services: [SVC] }, { namePrefix: 'EQ-' }], optionalServices: [SVC] });
+    const dev = this.dev;
+    if (!dev._eq) { dev._eq = true; dev.addEventListener('gattserverdisconnected', () => onBleLost(dev)); } // один слушатель на плату
     this.h.onState('connecting', this.dev.name);
     const srv = await this.dev.gatt.connect();
     const s = await srv.getPrimaryService(SVC);
@@ -172,21 +173,58 @@ const handlers = {
   onState(state, name) { S.mode = state; renderStatus(name); if (state === 'live' || state === 'demo') keepAwake(); },
 };
 
-async function connectBle() {
-  if (!BleTransport.supported()) { toast('Bluetooth в этом браузере недоступен. Открой апп в Chrome на Android.'); return; }
-  const prev = S.transport;
-  const t = new BleTransport(handlers);
+// ---------- подключение / автопереподключение ----------
+// Плата помнится (localStorage + getDevices, если браузер его даёт): после перезагрузки/закрытия вкладки
+// и при обрыве апп сам пробует подключиться 10 мин (столько плата ждёт до сна), пока вкладка на экране.
+const LAST_DEV = 'eq-last-dev', RECONN_MS = 10 * 60 * 1000;
+let reconnTimer = null, reconnUntil = 0;
+function onBleLost(dev) {
+  if (!(S.transport instanceof BleTransport) || S.transport.dev !== dev) return;
+  handlers.onState('lost', dev.name); S.knownDev = dev; scheduleReconnect(dev, 2000);
+}
+function scheduleReconnect(dev, first) { reconnUntil = performance.now() + RECONN_MS; clearTimeout(reconnTimer); reconnTimer = setTimeout(() => tryReconnect(dev), first); }
+async function tryReconnect(dev) {
+  reconnTimer = null;
+  if (S.mode === 'live' || S.mode === 'connecting') return;
+  if (document.visibilityState === 'visible' && await connectDev(dev, true)) return;
+  if (performance.now() < reconnUntil) reconnTimer = setTimeout(() => tryReconnect(dev), 4000);
+  else if (S.mode !== 'demo') handlers.onState('off');
+}
+async function connectDev(dev, quiet) {
+  const prev = S.transport, t = new BleTransport(handlers, dev);
   try {
     await t.start();
-    if (prev) prev.stop();
-    S.transport = t; S.zero = 0; S.attempts = []; renderAttempts();
+    if (prev && prev !== t) prev.stop();
+    clearTimeout(reconnTimer); reconnTimer = null;
+    S.transport = t; S.knownDev = t.dev; S.zero = 0; S.attempts = []; renderAttempts();
+    try { localStorage.setItem(LAST_DEV, t.dev.id); } catch (e) {}
+    return true;
   } catch (e) {
-    if (e && e.name === 'NotFoundError') return; // пользователь закрыл выбор
-    toast('Не удалось подключиться: ' + (e && e.message || e) + '. Проверь, что плата включена и рядом.');
-    if (prev) handlers.onState(prev instanceof DemoTransport ? 'demo' : 'off', 'Демо');
+    try { t.dev && t.dev.gatt.connected && t.dev.gatt.disconnect(); } catch (_) {}
+    if (e && e.name === 'NotFoundError') { if (prev) handlers.onState(prev instanceof DemoTransport ? 'demo' : S.mode, 'Демо'); return false; } // закрыл выбор
+    if (!quiet) toast('Не удалось подключиться: ' + (e && e.message || e) + '. Проверь, что плата включена и рядом' + (dev ? '; ещё нажатие — выбор платы.' : '.'));
+    handlers.onState(prev instanceof DemoTransport ? 'demo' : (dev ? 'lost' : 'off'), dev ? dev.name : 'Демо');
+    return false;
   }
 }
+async function connectBle() {
+  if (!BleTransport.supported()) { toast('Bluetooth в этом браузере недоступен. Открой апп в Chrome на Android.'); return; }
+  const known = S.mode !== 'live' && !S.pickNext && S.knownDev;
+  if (known) { clearTimeout(reconnTimer); if (await connectDev(known, false)) return; S.pickNext = true; return; } // та же плата без выбора
+  S.pickNext = false; await connectDev(null, false);
+}
+async function autoStart() {
+  let id = null; try { id = localStorage.getItem(LAST_DEV); } catch (e) {}
+  if (!id || !BleTransport.supported()) return startDemo();
+  handlers.onState('off');                                      // плата уже была — демо не включаем
+  try {
+    const d = navigator.bluetooth.getDevices && (await navigator.bluetooth.getDevices()).find(x => x.id === id);
+    if (d) { S.knownDev = d; handlers.onState('lost', d.name); scheduleReconnect(d, 0); }
+  } catch (e) {}
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && S.knownDev && reconnTimer) { clearTimeout(reconnTimer); tryReconnect(S.knownDev); } });
 function startDemo() {
+  clearTimeout(reconnTimer); reconnTimer = null;          // демо вручную — автопереподключение не мешает
   if (S.transport) S.transport.stop();
   S.transport = new DemoTransport(handlers); S.zero = 0; S.attempts = []; renderAttempts();
   S.transport.start();
@@ -214,7 +252,7 @@ function renderStatus(name) {
   const st = $('status'), map = { off: ['не подключено', 'off'], connecting: ['подключение…', 'wait'], live: [name || 'датчик', 'live'], demo: ['демо', 'demo'], lost: ['связь потеряна', 'err'] };
   const [txt, cls] = map[S.mode] || map.off;
   st.textContent = txt; st.dataset.state = cls;
-  $('btn-connect').textContent = S.mode === 'live' ? 'Переподключить' : 'Подключить';
+  $('btn-connect').textContent = (S.mode === 'live' || S.knownDev) ? 'Переподключить' : 'Подключить';
 }
 function renderBattery() {
   const el = $('bat'), b = S.bat;
@@ -340,6 +378,6 @@ $('btn-demo').onclick = startDemo;
 $('btn-zero').onclick = () => { doZero(); S.transport && S.transport.send([0x01]); };
 document.querySelectorAll('#seg-win button').forEach(b => b.onclick = () => { S.win = +b.dataset.v; savePrefs(); renderUnits(); });
 renderUnits(); renderStatus(); readColors();
-startDemo(); // открываемся в рабочем состоянии; подключение датчика заменит демо
+autoStart(); // плата уже подключалась → ждём её (автопереподключение), иначе открываемся в демо
 requestAnimationFrame(frame);
 initSW();
