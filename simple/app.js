@@ -1,4 +1,5 @@
 'use strict';
+const APPV = 'eqs-v0.1.3';  // подставляет build.py из sw.js
 /* EQ Trainer — веб-апп. Транспорт (BLE / демо) → парсер пакетов → буфер → детектор попыток + график. */
 
 // ---------- протокол (см. PROTOCOL.md) ----------
@@ -222,7 +223,8 @@ function renderBattery() {
   el.textContent = (b.flags & 2) ? 'заряжен' : (b.flags & 1) ? b.pct + '% ⚡' : b.pct + '%';
   el.title = `аккумулятор ${b.mv} мВ`;
 }
-function renderInfo() {}
+function renderInfo() { const i = S.info || {}; $('ver').textContent = `веб ${APPV}` + (i.fw ? ` · fw ${i.fw}` : ''); }
+renderInfo();
 function renderUnits() { document.querySelectorAll('#seg-win button').forEach(b => b.setAttribute('aria-pressed', +b.dataset.v === S.win)); }
 function renderAttempts() {} // в simple журнала нет; детектор остаётся для будущего
 

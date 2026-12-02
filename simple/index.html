@@ -21,7 +21,7 @@ body { background: var(--bg); color: var(--fg); font: 15px/1.3 var(--f); -webkit
 .bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 #now { font: 600 2.2rem/1 var(--f); font-variant-numeric: tabular-nums; }
 #unit { font-size: .9rem; color: var(--muted); align-self: flex-end; padding-bottom: 3px; }
-#status, #bat { font-size: .8rem; color: var(--muted); }
+#status, #bat, #ver { font-size: .8rem; color: var(--muted); }
 #status[data-state="err"] { color: var(--err); }
 .grow { flex: 1; }
 .mode { color: var(--muted); font-size: .85rem; text-decoration: none; border: 1px solid var(--grid); border-radius: 8px; padding: 0 10px; min-height: 40px; display: inline-flex; align-items: center; }
@@ -49,6 +49,7 @@ button[aria-pressed="true"] { background: var(--fg); color: var(--bg); border-co
     <button id="btn-demo">Демо</button>
     <button id="btn-zero">Ноль</button>
     <span class="grow"></span>
+    <span id="ver"></span>
     <span id="bat" hidden></span>
     <span id="status" data-state="off">не подключено</span>
   </div>

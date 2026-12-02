@@ -1,4 +1,5 @@
 'use strict';
+const APPV = 'eq-v0.1.7';  // подставляет build.py из sw.js
 /* EQ Trainer — веб-апп. Транспорт (BLE / демо) → парсер пакетов → буфер → детектор попыток + график. */
 
 // ---------- протокол (см. PROTOCOL.md) ----------
@@ -224,7 +225,8 @@ function renderBattery() {
   el.querySelector('span').textContent = (b.flags & 2) ? 'заряжен' : (b.flags & 1) ? b.pct + '% ⚡' : b.pct + '%';
   el.title = `аккумулятор ${b.mv} мВ`;
 }
-function renderInfo() { const i = S.info; $('info').textContent = `протокол v${i.proto ?? '?'} · прошивка ${i.fw ?? '?'} · ${S.rate} Гц · ${i.sensor ?? ''}`; }
+function renderInfo() { const i = S.info || {}; $('info').textContent = `веб ${APPV}` + (i.fw ? ` · прошивка ${i.fw} · протокол v${i.proto ?? '?'} · ${S.rate} Гц · ${i.sensor ?? ''}` : ''); }
+renderInfo();
 function renderUnits() {
   document.querySelectorAll('[data-unit-label]').forEach(e => e.textContent = UNITS[S.unit].name);
   document.querySelectorAll('#seg-unit button').forEach(b => b.setAttribute('aria-pressed', b.dataset.v === S.unit));
