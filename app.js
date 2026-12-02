@@ -1,10 +1,10 @@
 'use strict';
-const APPV = 'eq-v0.1.8';  // подставляет build.py из sw.js
+const APPV = 'eq-v0.1.9';  // подставляет build.py из sw.js
 /* EQ Trainer — веб-апп. Транспорт (BLE / демо) → парсер пакетов → буфер → детектор попыток + график. */
 
 // ---------- протокол (см. PROTOCOL.md) ----------
 const UUID = n => `e9a1000${n}-5c3b-4c1e-9f2a-7d1b3a6c0e01`;
-const SVC = UUID(1), CH_DATA = UUID(2), CH_INFO = UUID(3), CH_CTRL = UUID(4), CH_PWR = UUID(5);
+const SVC = UUID(1), CH_DATA = UUID(2), CH_INFO = UUID(3), CH_CTRL = UUID(4), CH_PWR = UUID(5), CH_OTA = UUID(6);
 
 function parsePacket(dv) {
   if (dv.byteLength < 8 || dv.getUint8(0) !== 0x01) return null;
@@ -38,6 +38,7 @@ class BleTransport {
       this.h.onInfo(JSON.parse(new TextDecoder().decode(raw)));
     } catch (e) { this.h.onInfo({}); }
     this.ctrl = await s.getCharacteristic(CH_CTRL);
+    try { this.ota = await s.getCharacteristic(CH_OTA); } catch (e) { this.ota = null; } // OTA — с прошивки 0.2.0
     try { // аккумулятор — есть с прошивки 0.1.2
       const pw = await s.getCharacteristic(CH_PWR);
       const onPw = dv => dv.byteLength >= 4 && this.h.onPower({ pct: dv.getUint8(0), flags: dv.getUint8(1), mv: dv.getUint16(2, true) });
@@ -153,7 +154,7 @@ function finishAttempt(end) {
 
 // ---------- приём пакетов ----------
 const handlers = {
-  onInfo(info) { S.info = info || {}; if (info && info.rate && info.rate !== S.rate) { S.rate = info.rate; S.buf = new Float32Array(S.rate * BUF_SEC); S.valid = new Uint8Array(S.rate * BUF_SEC); } resetBuffer(); renderInfo(); },
+  onInfo(info) { S.info = info || {}; otaAfterReboot(); if (info && info.rate && info.rate !== S.rate) { S.rate = info.rate; S.buf = new Float32Array(S.rate * BUF_SEC); S.valid = new Uint8Array(S.rate * BUF_SEC); } resetBuffer(); renderInfo(); },
   onPacket(p) {
     if (S.lastIdx >= 0 && p.first + p.samples.length - 1 < S.lastIdx - S.rate) resetBuffer(); // перезапуск устройства
     for (let i = 0; i < p.samples.length; i++) {
@@ -170,7 +171,7 @@ const handlers = {
     S.lastArrival = t;
   },
   onPower(p) { S.bat = p; renderBattery(); },
-  onState(state, name) { S.mode = state; renderStatus(name); if (state === 'live' || state === 'demo') keepAwake(); },
+  onState(state, name) { S.mode = state; renderStatus(name); renderFw(); if (state === 'live') checkFw(); if (state === 'live' || state === 'demo') keepAwake(); },
 };
 
 // ---------- подключение / автопереподключение ----------
@@ -263,7 +264,7 @@ function renderBattery() {
   el.querySelector('span').textContent = (b.flags & 2) ? 'заряжен' : (b.flags & 1) ? b.pct + '% ⚡' : b.pct + '%';
   el.title = `аккумулятор ${b.mv} мВ`;
 }
-function renderInfo() { const i = S.info || {}; $('info').textContent = `веб ${APPV}` + (i.fw ? ` · прошивка ${i.fw} · протокол v${i.proto ?? '?'} · ${S.rate} Гц · ${i.sensor ?? ''}` : ''); }
+function renderInfo() { const i = S.info || {}; $('info-t').textContent = `веб ${APPV}` + (i.fw ? ` · прошивка ${i.fw}${i.hw ? ' (' + i.hw + ')' : ''} · протокол v${i.proto ?? '?'} · ${S.rate} Гц · ${i.sensor ?? ''}` : '') + ' · '; renderFw(); }
 renderInfo();
 function renderUnits() {
   document.querySelectorAll('[data-unit-label]').forEach(e => e.textContent = UNITS[S.unit].name);
@@ -386,6 +387,99 @@ function frame(now) {
     $('now-peak-lbl').textContent = S.cur ? 'пик сейчас' : 'пик прошлой';
     $('readout').dataset.hit = S.target && v >= S.target ? '1' : '';
   }
+}
+
+// ---------- обновление прошивки по BLE (OTA, PROTOCOL.md) ----------
+// Сайт держит fw/manifest.json {version, hw:{'3v3': файл, '5v': файл}}; плата говорит в INFO fw/hw/ota.
+const FW_BASE = './fw/', OTA_ERR = { 1: 'плата не смогла начать', 2: 'сбой порядка данных', 3: 'ошибка записи флеша',
+  4: 'контрольная сумма не сошлась', 5: 'плата не приняла образ', 6: 'сбой протокола', 7: 'файл не помещается' };
+let fwLatest = null, fwCheckedAt = 0;
+const isVer = v => /^\d+\.\d+\.\d+$/.test(v || '');
+const verCmp = (a, b) => { const x = a.split('.').map(Number), y = b.split('.').map(Number); for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] - y[i]; return 0; };
+async function checkFw() {
+  if (performance.now() - fwCheckedAt < 60000 && fwLatest) return renderFw();
+  try { const r = await fetch(FW_BASE + 'manifest.json', { cache: 'no-store' }); if (r.ok) { fwLatest = await r.json(); fwCheckedAt = performance.now(); } } catch (e) {}
+  renderFw();
+}
+function renderFw() {
+  const el = $('fw'), i = S.info || {}, L = fwLatest, live = S.mode === 'live' && S.transport instanceof BleTransport;
+  let h = '';
+  if (S.ota && S.ota.pct != null) h = `<span>Обновление прошивки: ${S.ota.msg || Math.floor(S.ota.pct) + '%'}</span><progress max="100" value="${S.ota.pct}"></progress>`;
+  else if (live && L && isVer(L.version) && isVer(i.fw) && verCmp(L.version, i.fw) > 0)
+    h = i.ota && S.transport.ota && L.hw && L.hw[i.hw]
+      ? `<span>Доступна прошивка ${L.version} (сейчас ${i.fw})</span><button id="btn-fw">Обновить прошивку</button>`
+      : `<span>Есть прошивка ${L.version} (сейчас ${i.fw}). Эта плата обновляется по воздуху только с 0.2.0 — один раз прошей по USB.</span><a href="flash.html">Прошить по USB</a>`;
+  el.innerHTML = h; el.hidden = !h;
+  const b = $('btn-fw'); if (b) b.onclick = updateFw;
+}
+function findBytes(hay, needle) {
+  outer: for (let i = 0; i <= hay.length - needle.length; i++) { for (let j = 0; j < needle.length; j++) if (hay[i + j] !== needle[j]) continue outer; return i; }
+  return -1;
+}
+async function updateFw() {
+  const t = S.transport, i = S.info || {}, L = fwLatest, file = L && L.hw && L.hw[i.hw];
+  if (!(t instanceof BleTransport) || !t.ota || !file || S.ota) return;
+  if (!confirm(`Обновить прошивку ${i.fw} → ${L.version}?\n\nЗаймёт около минуты. Держи телефон рядом и не закрывай апп. Если связь оборвётся — плата останется на старой прошивке.`)) return;
+  S.ota = { pct: 0, msg: 'скачиваю файл…' }; renderFw();
+  try {
+    const r = await fetch(FW_BASE + file, { cache: 'no-store' });
+    if (!r.ok) throw new Error('файл прошивки не скачался');
+    const img = new Uint8Array(await r.arrayBuffer());
+    if (img[0] !== 0xE9 || findBytes(img, new TextEncoder().encode(`EQFW:${i.hw}:${L.version}`)) < 0) throw new Error('файл не подходит к этой плате');
+    const sha = new Uint8Array(await crypto.subtle.digest('SHA-256', img));
+    await otaSend(t.ota, img, sha);
+    S.ota = { pct: 100, msg: 'плата перезагружается…', want: L.version, at: performance.now() }; renderFw();
+    setTimeout(() => { if (S.ota && S.ota.want) { S.ota = null; renderFw(); toast('Плата не переподключилась — нажми «Переподключить»'); } }, 90000);
+  } catch (e) {
+    S.ota = null; renderFw();
+    try { await t.ota.writeValueWithResponse(new Uint8Array([0x13])); } catch (_) {}
+    toast('Прошивка не обновлена: ' + (e.message || e) + '. Плата на старой версии.');
+  }
+}
+async function otaSend(ch, img, sha) {
+  const q = []; let waiter = null;
+  const onMsg = e => { const v = e.target.value; if (v.byteLength < 6) return;
+    const m = { t: v.getUint8(0), st: v.getUint8(1), v: v.getUint32(2, true) };
+    if (waiter) { const w = waiter; waiter = null; w(m); } else q.push(m); };
+  const recv = ms => q.length ? Promise.resolve(q.shift()) : new Promise((res, rej) => {
+    const to = setTimeout(() => { waiter = null; rej(new Error('плата не отвечает')); }, ms);
+    waiter = m => { clearTimeout(to); res(m); }; });
+  const write = async p => { for (let k = 0; ; k++) { try { return await ch.writeValueWithoutResponse(p); } catch (e) { if (k >= 3 || !S.transport) throw e; await new Promise(r => setTimeout(r, 60)); } } };
+  ch.addEventListener('characteristicvaluechanged', onMsg);
+  try {
+    await ch.startNotifications();
+    const b = new Uint8Array(37); b[0] = 0x10; new DataView(b.buffer).setUint32(1, img.length, true); b.set(sha, 5);
+    await ch.writeValueWithResponse(b);
+    const m = await recv(8000);
+    if (m.t !== 0x90 || m.st) throw new Error(OTA_ERR[m.st] || 'плата отказалась');
+    const chunk = Math.max(15, Math.min(m.v || 23, 247) - 3 - 5), WIN = 16384;
+    let off = 0, acked = 0;
+    const handle = m => {
+      if (m.t === 0x91) acked = Math.max(acked, m.v);
+      else if (m.t === 0x9F && m.st === 2) off = acked = m.v;     // плата просит продолжить с её смещения
+      else if (m.t === 0x9F) throw new Error(OTA_ERR[m.st] || 'ошибка платы');
+      S.ota.msg = null; S.ota.pct = acked / img.length * 100; renderFw();
+    };
+    S.ota.msg = null; renderFw();
+    while (acked < img.length) {
+      while (off < img.length && off - acked < WIN) {
+        const n = Math.min(chunk, img.length - off), p = new Uint8Array(5 + n);
+        p[0] = 0x11; new DataView(p.buffer).setUint32(1, off, true); p.set(img.subarray(off, off + n), 5);
+        await write(p); off += n;
+        while (q.length) handle(q.shift());
+      }
+      if (acked < img.length) handle(await recv(10000));
+    }
+    S.ota.msg = 'проверка…'; renderFw();
+    await ch.writeValueWithResponse(new Uint8Array([0x12]));
+    let e; do e = await recv(15000); while (e.t === 0x91);
+    if (e.t !== 0x92 || e.st) throw new Error(OTA_ERR[e.st] || 'плата не приняла прошивку');
+  } finally { ch.removeEventListener('characteristicvaluechanged', onMsg); }
+}
+function otaAfterReboot() {    // после OTA плата перезагрузилась и переподключилась — какая версия встала
+  if (!S.ota || !S.ota.want || !S.info.fw) return;
+  const ok = S.info.fw === S.ota.want, want = S.ota.want; S.ota = null;
+  toast(ok ? `Прошивка обновлена до ${want}` : `Плата осталась на прошивке ${S.info.fw}`);
 }
 
 // ---------- обновления (service worker, только на хостинге) ----------

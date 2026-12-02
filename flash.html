@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#061720">
+<link rel="icon" href="icon-192.png">
+<title>EQ Тренажёр — прошивка по USB</title>
+<script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
+<style>
+:root { --bg: #061720; --surface: #0b2330; --line: #17394a; --fg: #e3f0f4; --muted: #86a6b3; --signal: #49c6d6; --warn: #ff9d4a; color-scheme: dark; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+.wrap { max-width: 640px; margin: 0 auto; padding: 20px 16px 40px; }
+h1 { font-size: 1.35rem; margin: 0 0 6px; }
+a { color: var(--signal); }
+.panel { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 14px 16px; margin: 14px 0; }
+.btns { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 10px; }
+button { font: 700 .95rem system-ui, sans-serif; padding: 10px 16px; border-radius: 10px; border: 1px solid var(--signal); background: var(--signal); color: var(--bg); cursor: pointer; }
+.muted { color: var(--muted); font-size: .9rem; }
+.warn { color: var(--warn); }
+ol { padding-left: 1.3em; margin: 6px 0; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Прошивка платы по USB</h1>
+  <p class="muted">Нужна один раз: для плат с прошивкой старше 0.2.0 или если плата не запускается. Дальше прошивка обновляется
+    по Bluetooth прямо из аппа (кнопка «Обновить прошивку» появляется сама). <a href="./">← в апп</a></p>
+  <div class="panel">
+    <ol>
+      <li>Открой эту страницу в Chrome или Edge на компьютере и подключи плату USB-кабелем.</li>
+      <li>Нажми кнопку своего датчика и выбери порт платы (USB JTAG/serial debug unit).</li>
+      <li>На вопрос про стирание (Erase) — <b class="warn">не ставь галку</b>, иначе сотрётся калибровка.</li>
+    </ol>
+    <div class="btns">
+      <esp-web-install-button manifest="fw/install-3v3.json"><button slot="activate">Датчик 3.3 В (…KPGPN33)</button>
+        <span slot="unsupported" class="warn">Этот браузер не умеет Web Serial — открой страницу в Chrome или Edge на компьютере.</span></esp-web-install-button>
+      <esp-web-install-button manifest="fw/install-5v.json"><button slot="activate">Датчик 5 В (…KPGPN)</button><span slot="unsupported"></span></esp-web-install-button>
+    </div>
+    <p class="muted" id="ver"></p>
+  </div>
+  <p class="muted">Порт не находится? Зажми BOOT, нажми и отпусти RST, отпусти BOOT — и попробуй ещё раз. После прошивки нажми RST.</p>
+</div>
+<script>fetch('fw/manifest.json', { cache: 'no-store' }).then(r => r.json()).then(m => document.getElementById('ver').textContent = 'Версия прошивки на сайте: ' + m.version).catch(() => {});</script>
+</body>
+</html>

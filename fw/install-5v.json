@@ -1,0 +1,1 @@
+{"name": "EQ Тренажёр (5v)", "version": "0.2.0", "new_install_prompt_erase": false, "builds": [{"chipFamily": "ESP32-C3", "parts": [{"path": "bootloader-5v.bin", "offset": 0}, {"path": "partitions-5v.bin", "offset": 32768}, {"path": "boot_app0.bin", "offset": 57344}, {"path": "eq-fw-0.2.0-5v.app.bin", "offset": 65536}]}]}
