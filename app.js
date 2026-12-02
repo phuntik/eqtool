@@ -1,5 +1,5 @@
 'use strict';
-const APPV = 'eq-v0.1.9';  // подставляет build.py из sw.js
+const APPV = 'eq-v0.1.10';  // подставляет build.py из sw.js
 /* EQ Trainer — веб-апп. Транспорт (BLE / демо) → парсер пакетов → буфер → детектор попыток + график. */
 
 // ---------- протокол (см. PROTOCOL.md) ----------
@@ -26,18 +26,20 @@ function buildPacket(seq, first, pa) {
 class BleTransport {
   constructor(h, dev) { this.h = h; this.dev = dev || null; }
   static supported() { return !!(navigator.bluetooth && navigator.bluetooth.requestDevice); }
+  async pick() { if (!this.dev) this.dev = await navigator.bluetooth.requestDevice({ filters: [{ services: [SVC] }, { namePrefix: 'EQ-' }], optionalServices: [SVC] }); }
   async start() {
-    if (!this.dev) this.dev = await navigator.bluetooth.requestDevice({ filters: [{ services: [SVC] }, { namePrefix: 'EQ-' }], optionalServices: [SVC] });
+    await this.pick();
     const dev = this.dev;
     if (!dev._eq) { dev._eq = true; dev.addEventListener('gattserverdisconnected', () => onBleLost(dev)); } // один слушатель на плату
     this.h.onState('connecting', this.dev.name);
-    const srv = await this.dev.gatt.connect();
-    const s = await srv.getPrimaryService(SVC);
+    this.step = 'connect'; const srv = await this.dev.gatt.connect();
+    this.step = 'service'; const s = await srv.getPrimaryService(SVC);
+    this.step = 'info';
     try {
       const raw = await (await s.getCharacteristic(CH_INFO)).readValue();
       this.h.onInfo(JSON.parse(new TextDecoder().decode(raw)));
     } catch (e) { this.h.onInfo({}); }
-    this.ctrl = await s.getCharacteristic(CH_CTRL);
+    this.step = 'ctrl'; this.ctrl = await s.getCharacteristic(CH_CTRL);
     try { this.ota = await s.getCharacteristic(CH_OTA); } catch (e) { this.ota = null; } // OTA — с прошивки 0.2.0
     try { // аккумулятор — есть с прошивки 0.1.2
       const pw = await s.getCharacteristic(CH_PWR);
@@ -45,7 +47,7 @@ class BleTransport {
       pw.addEventListener('characteristicvaluechanged', e => onPw(e.target.value));
       onPw(await pw.readValue()); await pw.startNotifications();
     } catch (e) { this.h.onPower(null); }
-    const d = await s.getCharacteristic(CH_DATA);
+    this.step = 'data'; const d = await s.getCharacteristic(CH_DATA);
     d.addEventListener('characteristicvaluechanged', e => { const p = parsePacket(e.target.value); if (p) this.h.onPacket(p); });
     await d.startNotifications();
     this.h.onState('live', this.dev.name);
@@ -194,15 +196,16 @@ async function tryReconnect(dev) {
 async function connectDev(dev, quiet) {
   const prev = S.transport, t = new BleTransport(handlers, dev);
   try {
-    await t.start();
+    if (!dev) await t.pick();                                 // выбор платы — без таймаута, человек думает
+    let to; await Promise.race([t.start(), new Promise((_, rej) => to = setTimeout(() => rej(new Error(`нет ответа 15 с (шаг ${t.step || '?'})`)), 15000))]).finally(() => clearTimeout(to));
     if (prev && prev !== t) prev.stop();
     clearTimeout(reconnTimer); reconnTimer = null;
-    S.transport = t; S.knownDev = t.dev; S.zero = 0; S.attempts = []; renderAttempts();
+    S.transport = t; S.knownDev = t.dev; S.zero = 0; S.attempts = []; renderAttempts(); renderFw(); // onState('live') пришёл до S.transport = t
     try { localStorage.setItem(LAST_DEV, t.dev.id); } catch (e) {}
     return true;
   } catch (e) {
     try { t.dev && t.dev.gatt.connected && t.dev.gatt.disconnect(); } catch (_) {}
-    if (e && e.name === 'NotFoundError') { if (prev) handlers.onState(prev instanceof DemoTransport ? 'demo' : S.mode, 'Демо'); return false; } // закрыл выбор
+    if (e && e.name === 'NotFoundError' && !dev) { if (prev) handlers.onState(prev instanceof DemoTransport ? 'demo' : S.mode, 'Демо'); return false; } // закрыл выбор
     if (!quiet) toast('Не удалось подключиться: ' + (e && e.message || e) + '. Проверь, что плата включена и рядом' + (dev ? '; ещё нажатие — выбор платы.' : '.'));
     handlers.onState(prev instanceof DemoTransport ? 'demo' : (dev ? 'lost' : 'off'), dev ? dev.name : 'Демо');
     return false;
@@ -496,6 +499,9 @@ function initSW() {
 }
 
 // ---------- старт ----------
+// любая необработанная ошибка — на экран (на телефоне консоли не видно)
+window.addEventListener('error', e => toast('Ошибка: ' + (e.message || e)));
+window.addEventListener('unhandledrejection', e => toast('Ошибка: ' + (e.reason && e.reason.message || e.reason)));
 $('btn-connect').onclick = connectBle;
 $('btn-demo').onclick = startDemo;
 $('btn-zero').onclick = () => { doZero(); S.transport && S.transport.send([0x01]); };
