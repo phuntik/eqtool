@@ -120,7 +120,7 @@ const UNITS = { hpa: { k: 1, name: 'гПа', dec: 1 }, cmh2o: { k: 1.01972, name
 const fmt = (hpa, dec) => (hpa * UNITS[S.unit].k).toFixed(dec ?? UNITS[S.unit].dec);
 
 const N = () => S.buf.length;
-function resetBuffer() { S.valid.fill(0); S.lastIdx = -1; S.head = -1; S.cur = null; S.below = 0; }
+function resetBuffer() { S.valid.fill(0); S.lastIdx = -1; S.head = -1; S.jit = 0; S.lastArrival = 0; S.cur = null; S.below = 0; }
 
 // ---------- детектор попыток ----------
 const TH_START = 5, TH_END = 2, END_HOLD_MS = 150, MIN_MS = 40;
@@ -162,7 +162,10 @@ const handlers = {
     // дыра в номерах — помечаем пропуск, чтобы линия рвалась
     if (S.lastIdx >= 0) for (let j = S.lastIdx + 1; j < p.first && j > p.first - N(); j++) S.valid[j % N()] = 0;
     S.lastIdx = Math.max(S.lastIdx, p.first + p.samples.length - 1);
-    S.lastArrival = performance.now();
+    // джиттер прихода пакетов: максимум интервала с медленным спадом → запас графика
+    const t = performance.now();
+    if (S.lastArrival) { const g = t - S.lastArrival; if (g < 1000) S.jit = Math.max(g, (S.jit || 0) * 0.98); }
+    S.lastArrival = t;
   },
   onPower(p) { S.bat = p; renderBattery(); },
   onState(state, name) { S.mode = state; renderStatus(name); if (state === 'live' || state === 'demo') keepAwake(); },
@@ -236,11 +239,17 @@ function frame(now) {
   if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); }
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H);
 
-  // плавная «голова»: опережаем последний пакет по часам, но с задержкой 40 мс
-  const DELAY = 0.04 * S.rate;
+  // плавная «голова»: едет с постоянной скоростью rate, мягко подтягиваясь к цели
+  // «последний пакет + прошедшее время − запас»; запас = джиттер BLE ×1.3 (40–400 мс)
+  const dt = Math.min(100, now - (S.lastFrame || now)); S.lastFrame = now;
   if (S.lastIdx >= 0) {
-    const est = S.lastIdx + (now - S.lastArrival) * S.rate / 1000 - DELAY;
-    S.head = Math.max(S.head, Math.min(est, S.lastIdx));
+    const delay = Math.min(400, Math.max(40, (S.jit || 0) * 1.3 + 15)) * S.rate / 1000;
+    const target = S.lastIdx + (now - S.lastArrival) * S.rate / 1000 - delay;
+    if (S.head < 0 || Math.abs(target - S.head) > S.rate * 0.5) S.head = Math.min(target, S.lastIdx);
+    else {
+      const k = Math.max(-0.5, Math.min(0.5, (target - S.head) / (S.rate * 0.2)));
+      S.head = Math.min(S.lastIdx, S.head + dt * S.rate / 1000 * (1 + k));
+    }
   }
   const head = Math.floor(S.head), span = S.win * S.rate;
   const padL = 30, padR = 6, padT = 8, padB = 18, cw = W - padL - padR, ch = H - padT - padB;
