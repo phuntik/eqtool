@@ -1,5 +1,5 @@
 'use strict';
-const APPV = 'eq-v0.1.10';  // подставляет build.py из sw.js
+const APPV = 'eq-v0.1.11';  // подставляет build.py из sw.js
 /* EQ Trainer — веб-апп. Транспорт (BLE / демо) → парсер пакетов → буфер → детектор попыток + график. */
 
 // ---------- протокол (см. PROTOCOL.md) ----------
@@ -394,11 +394,11 @@ function frame(now) {
 
 // ---------- обновление прошивки по BLE (OTA, PROTOCOL.md) ----------
 // Сайт держит fw/manifest.json {version, hw:{'3v3': файл, '5v': файл}}; плата говорит в INFO fw/hw/ota.
-const FW_BASE = './fw/', OTA_ERR = { 1: 'плата не смогла начать', 2: 'сбой порядка данных', 3: 'ошибка записи флеша',
+var FW_BASE = './fw/', OTA_ERR = { 1: 'плата не смогла начать', 2: 'сбой порядка данных', 3: 'ошибка записи флеша',
   4: 'контрольная сумма не сошлась', 5: 'плата не приняла образ', 6: 'сбой протокола', 7: 'файл не помещается' };
-let fwLatest = null, fwCheckedAt = 0;
-const isVer = v => /^\d+\.\d+\.\d+$/.test(v || '');
-const verCmp = (a, b) => { const x = a.split('.').map(Number), y = b.split('.').map(Number); for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] - y[i]; return 0; };
+var fwLatest = null, fwCheckedAt = 0; // var: renderFw зовут и до этой строки (TDZ у let/const)
+var isVer = v => /^\d+\.\d+\.\d+$/.test(v || '');
+var verCmp = (a, b) => { const x = a.split('.').map(Number), y = b.split('.').map(Number); for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] - y[i]; return 0; };
 async function checkFw() {
   if (performance.now() - fwCheckedAt < 60000 && fwLatest) return renderFw();
   try { const r = await fetch(FW_BASE + 'manifest.json', { cache: 'no-store' }); if (r.ok) { fwLatest = await r.json(); fwCheckedAt = performance.now(); } } catch (e) {}
